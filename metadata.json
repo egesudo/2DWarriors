@@ -1,0 +1,6 @@
+{
+  "name": "Iron Sector",
+  "description": "A 2D top-down tactical military-industrial mini war game featuring three objective-driven missions, endless survival mode, Aim Down Sights combat, destructible cover, and distinct enemy AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
