@@ -382,8 +382,10 @@ export class MissionManager {
           this.stage = 2;
           if (!this.bossSpawned) {
             this.bossSpawned = true;
+            const bossX = extractPad ? extractPad.x : this.config.mapWidth * 0.5;
+            const bossY = (extractPad ? extractPad.y : 200) + 110;
             this.callbacks.onSpawnEnemy(
-              createEnemyEntity('boss', 1050, 270, [], true, false)
+              createEnemyEntity('boss', bossX, bossY, [], true, false)
             );
             this.queueReinforcements([
               { delay: 0.6, type: 'breacher' },
@@ -445,7 +447,10 @@ export class MissionManager {
         }
         if (this.betweenWaveTimer <= 0) {
           this.betweenWaveTimer = 4.0;
-          this.spawnSupplyDrop(925, 700);
+          this.spawnSupplyDrop(
+            core?.x ?? this.config.mapWidth * 0.5,
+            core?.y ?? this.config.mapHeight * 0.5
+          );
           this.callbacks.onWaveSurvived?.(this.wave);
           this.callbacks.onObjectiveEvent(
             `Wave ${this.wave} Repelled · Repair Core [E] & Resupply`

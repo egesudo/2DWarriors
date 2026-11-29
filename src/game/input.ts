@@ -7,6 +7,7 @@ export interface InputCallbacks {
   onGrenadeAimStart: () => void;
   onGrenadeAimRelease: () => void;
   onGrenadeAimCancel: () => void;
+  onFlareLaunch: () => void;
   onPauseToggle: () => void;
   onMiniMapToggle: () => void;
   onInteractPressed: () => void;
@@ -109,6 +110,7 @@ export class InputManager {
         this.grenadeKeyHeld = true;
         this.callbacks.onGrenadeAimStart();
       }
+      else if (e.code === 'KeyF') this.callbacks.onFlareLaunch();
       else if (e.code === 'KeyM') this.callbacks.onMiniMapToggle();
       else if (e.code === 'KeyE') {
         this.interactHeld = true;

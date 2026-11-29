@@ -209,7 +209,15 @@ export function MiniMap({ data, missionId, visible, onToggle }: MiniMapProps) {
     const toX = (wx: number) => offsetX + wx * scale;
     const toY = (wy: number) => offsetY + wy * scale;
 
-    ctx.fillStyle = '#151c24';
+    const themeBgMap: Record<string, string> = {
+      industrial: '#151c24',
+      desert: '#2a2117',
+      urban: '#141921',
+      forest: '#142016',
+      proving_ground: '#171f27',
+    };
+
+    ctx.fillStyle = themeBgMap[data.theme] ?? '#151c24';
     ctx.fillRect(offsetX, offsetY, drawW, drawH);
     ctx.strokeStyle = '#334155';
     ctx.lineWidth = 1;
@@ -219,17 +227,43 @@ export function MiniMap({ data, missionId, visible, onToggle }: MiniMapProps) {
       if (z.kind === 'road') ctx.fillStyle = '#0f141a';
       else if (z.kind === 'helipad') ctx.fillStyle = 'rgba(16, 185, 129, 0.16)';
       else if (z.kind === 'building') ctx.fillStyle = '#222b36';
+      else if (z.kind === 'sand') ctx.fillStyle = '#362a1d';
+      else if (z.kind === 'dune') ctx.fillStyle = '#403222';
+      else if (z.kind === 'dirt_track') ctx.fillStyle = '#282118';
+      else if (z.kind === 'ruined_floor') ctx.fillStyle = '#212730';
+      else if (z.kind === 'grass_clearing') ctx.fillStyle = '#1b2b1d';
+      else if (z.kind === 'range_lane') ctx.fillStyle = '#1e2731';
       else ctx.fillStyle = '#1c242e';
       ctx.fillRect(toX(z.x), toY(z.y), z.w * scale, z.h * scale);
     }
 
     for (const obs of data.obstacles) {
+      if (obs.kind === 'tree') {
+        const tx = toX(obs.x + obs.w * 0.5);
+        const ty = toY(obs.y + obs.h * 0.5);
+        ctx.fillStyle = 'rgba(34, 84, 46, 0.85)';
+        ctx.beginPath();
+        ctx.arc(tx, ty, Math.max(1.8, obs.w * scale * 0.9), 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+
       if (obs.kind === 'fuel_barrel') {
-        ctx.fillStyle = 'rgba(220, 38, 38, 0.75)';
-      } else if (obs.kind === 'wood_crate') {
-        ctx.fillStyle = 'rgba(180, 120, 50, 0.75)';
+        ctx.fillStyle = 'rgba(220, 38, 38, 0.78)';
+      } else if (obs.kind === 'wood_crate' || obs.kind === 'fallen_log') {
+        ctx.fillStyle = 'rgba(160, 108, 52, 0.78)';
       } else if (obs.kind === 'sandbag') {
-        ctx.fillStyle = 'rgba(140, 124, 96, 0.7)';
+        ctx.fillStyle = 'rgba(140, 124, 96, 0.75)';
+      } else if (obs.kind === 'desert_rock') {
+        ctx.fillStyle = '#755a41';
+      } else if (obs.kind === 'forest_rock') {
+        ctx.fillStyle = '#4c5761';
+      } else if (obs.kind === 'rubble') {
+        ctx.fillStyle = '#525c67';
+      } else if (obs.kind === 'vehicle_wreck') {
+        ctx.fillStyle = '#64748b';
+      } else if (obs.kind === 'machinery') {
+        ctx.fillStyle = 'rgba(217, 155, 67, 0.65)';
       } else {
         ctx.fillStyle = '#475569';
       }
@@ -264,6 +298,56 @@ export function MiniMap({ data, missionId, visible, onToggle }: MiniMapProps) {
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.restore();
+
+    for (const hz of data.hazards ?? []) {
+      const hx = toX(hz.x);
+      const hy = toY(hz.y);
+      if (hz.kind === 'sand_pit') {
+        ctx.strokeStyle = 'rgba(214, 179, 132, 0.48)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        ctx.arc(hx, hy, Math.max(3, hz.radius * scale), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (hz.kind === 'steam_vent') {
+        ctx.fillStyle =
+          hz.phase === 'active'
+            ? '#e2e8f0'
+            : hz.phase === 'warning'
+            ? '#f59e0b'
+            : 'rgba(148, 163, 184, 0.5)';
+        ctx.beginPath();
+        ctx.arc(hx, hy, 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (hz.kind === 'power_line') {
+        ctx.strokeStyle =
+          hz.phase === 'active'
+            ? '#7dd3fc'
+            : hz.phase === 'warning'
+            ? '#38bdf8'
+            : 'rgba(56, 189, 248, 0.42)';
+        ctx.lineWidth = hz.phase === 'active' ? 1.8 : 1.1;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(toX(hz.x2 ?? hz.x), toY(hz.y2 ?? hz.y));
+        ctx.stroke();
+      } else if (hz.kind === 'tripwire') {
+        if (hz.phase !== 'active') continue;
+        ctx.strokeStyle = 'rgba(248, 113, 113, 0.85)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(hx, hy);
+        ctx.lineTo(toX(hz.x2 ?? hz.x), toY(hz.y2 ?? hz.y));
+        ctx.stroke();
+      } else if (hz.kind === 'shock_mine') {
+        if (hz.phase !== 'active' && hz.phase !== 'warning') continue;
+        ctx.fillStyle = hz.phase === 'warning' ? '#ef4444' : '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(hx, hy, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
 
     for (const pk of data.pickups) {
       ctx.fillStyle =
@@ -314,9 +398,35 @@ export function MiniMap({ data, missionId, visible, onToggle }: MiniMapProps) {
       }
     }
 
+    for (const fl of data.flares ?? []) {
+      const fx = toX(fl.x);
+      const fy = toY(fl.y);
+      const fr = Math.max(4, fl.radius * scale);
+      ctx.fillStyle = 'rgba(251, 113, 133, 0.12)';
+      ctx.beginPath();
+      ctx.arc(fx, fy, fr, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(fx, fy, fr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = '#fda4af';
+      ctx.beginPath();
+      ctx.arc(fx, fy, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     for (const en of data.enemies) {
       const ex = toX(en.x);
       const ey = toY(en.y);
+      if (en.flareLit) {
+        ctx.strokeStyle = 'rgba(253, 164, 175, 0.85)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 4.2, 0, Math.PI * 2);
+        ctx.stroke();
+      }
       if (en.type === 'boss') {
         ctx.save();
         ctx.translate(ex, ey);

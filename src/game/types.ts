@@ -29,13 +29,27 @@ export type AIState =
   | 'TELEGRAPH'
   | 'ATTACK_OBJECTIVE';
 
+export type MapTheme =
+  | 'industrial'
+  | 'desert'
+  | 'urban'
+  | 'forest'
+  | 'proving_ground';
+
 export type ObstacleKind =
   | 'concrete_wall'
   | 'container_olive'
   | 'container_slate'
   | 'sandbag'
   | 'wood_crate'
-  | 'fuel_barrel';
+  | 'fuel_barrel'
+  | 'vehicle_wreck'
+  | 'rubble'
+  | 'machinery'
+  | 'desert_rock'
+  | 'forest_rock'
+  | 'tree'
+  | 'fallen_log';
 
 export type PickupKind = 'medkit' | 'ammo' | 'armor' | 'grenade';
 
@@ -45,6 +59,20 @@ export type ObjectiveKind =
   | 'demo_charge'
   | 'extraction'
   | 'protect_core';
+
+export type HazardKind =
+  | 'steam_vent'
+  | 'sand_pit'
+  | 'power_line'
+  | 'tripwire'
+  | 'shock_mine';
+
+export type HazardPhase =
+  | 'idle'
+  | 'warning'
+  | 'active'
+  | 'triggered'
+  | 'disabled';
 
 export type MissionRank = 'S' | 'A' | 'B' | 'C';
 
@@ -121,6 +149,7 @@ export interface Obstacle {
   hp: number;
   maxHp: number;
   explosive?: boolean;
+  variant?: number;
   hitFlash: number;
 }
 
@@ -129,7 +158,19 @@ export interface FloorZone {
   y: number;
   w: number;
   h: number;
-  kind: 'concrete' | 'helipad' | 'hazard_lane' | 'warehouse' | 'road' | 'building';
+  kind:
+    | 'concrete'
+    | 'helipad'
+    | 'hazard_lane'
+    | 'warehouse'
+    | 'road'
+    | 'building'
+    | 'sand'
+    | 'dune'
+    | 'dirt_track'
+    | 'ruined_floor'
+    | 'grass_clearing'
+    | 'range_lane';
   label?: string;
 }
 
@@ -167,6 +208,24 @@ export interface Pickup {
   ttl: number;
 }
 
+export interface Hazard {
+  id: string;
+  kind: HazardKind;
+  x: number;
+  y: number;
+  x2?: number;
+  y2?: number;
+  radius: number;
+  phase: HazardPhase;
+  timer: number;
+  tickTimer: number;
+  audioTimer: number;
+  cycleOffset: number;
+  rearmTimer: number;
+}
+
+export type HazardSpec = Omit<Hazard, 'tickTimer' | 'rearmTimer' | 'audioTimer'>;
+
 export interface PlayerEntity {
   x: number;
   y: number;
@@ -186,6 +245,10 @@ export interface PlayerEntity {
   weapons: Record<WeaponId, WeaponInventorySlot>;
   grenades: number;
   maxGrenades: number;
+  flares: number;
+  maxFlares: number;
+  flareCooldown: number;
+  flareLaunchAnim: number;
   reloading: boolean;
   reloadTimer: number;
   reloadDuration: number;
@@ -204,6 +267,11 @@ export interface PlayerEntity {
   hitFlash: number;
   invulnTimer: number;
   walkPhase: number;
+  hazardSlowTimer: number;
+  hazardStunTimer: number;
+  hazardDamageCooldown: number;
+  shellInsertAnim?: number;
+  sprintDustTimer?: number;
 }
 
 export interface EnemyEntity {
@@ -234,6 +302,12 @@ export interface EnemyEntity {
   aimTargetPos: Vec2 | null;
   bossPhase?: number;
   focusObjective?: boolean;
+  hazardSlowTimer?: number;
+  hazardStunTimer?: number;
+  hazardDamageCooldown?: number;
+  flareLitTimer?: number;
+  weaponRecoil?: number;
+  hitStaggerTimer?: number;
 }
 
 export interface DyingEnemy {
@@ -291,6 +365,25 @@ export interface GrenadeEntity {
   trail: Vec2[];
 }
 
+export interface FlareEntity {
+  id: string;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  z: number;
+  vz: number;
+  airborne: boolean;
+  bounced: boolean;
+  burnTimer: number;
+  maxBurnTime: number;
+  lightRadius: number;
+  flickerSeed: number;
+  rotation: number;
+  sparkTimer: number;
+  trail: Vec2[];
+}
+
 export interface Particle {
   x: number;
   y: number;
@@ -302,18 +395,26 @@ export interface Particle {
   life: number;
   maxLife: number;
   drag: number;
-  kind: 'spark' | 'smoke' | 'debris' | 'ring' | 'flash' | 'blood';
+  kind: 'spark' | 'smoke' | 'debris' | 'ring' | 'flash' | 'blood' | 'casing' | 'fireball';
+  casingKind?: 'brass' | 'shotgun_shell';
+  depositDrop?: boolean;
+  angle?: number;
+  spin?: number;
 }
 
 export interface Decal {
   x: number;
   y: number;
   angle: number;
-  kind: 'casing' | 'scorch' | 'splinter' | 'blood' | 'mag';
+  kind: 'casing' | 'scorch' | 'splinter' | 'blood' | 'puddle' | 'mag' | 'chip';
   size: number;
   alpha: number;
   stretch?: number;
   color?: string;
+  casingKind?: 'brass' | 'shotgun_shell';
+  ttl?: number;
+  maxTtl?: number;
+  seed?: number;
 }
 
 export interface FloatingText {
@@ -344,6 +445,7 @@ export interface MissionConfig {
   code: string;
   title: string;
   subtitle: string;
+  theme: MapTheme;
   difficulty: MissionDifficulty;
   objectiveSummary: string;
   previewImage: string;
@@ -358,6 +460,7 @@ export interface MissionConfig {
   lights: LightSource[];
   spawnPoints: Vec2[];
   objectiveNodes: Omit<ObjectiveNode, 'progress'>[];
+  hazards: HazardSpec[];
   initialEnemies: { type: EnemyType; x: number; y: number; patrol?: Vec2[]; focusObjective?: boolean }[];
 }
 
@@ -387,6 +490,8 @@ export interface HudSnapshot {
   }[];
   grenades: number;
   maxGrenades: number;
+  flares: number;
+  maxFlares: number;
   reloading: boolean;
   reloadProgress: number;
   objectiveTitle: string;
@@ -423,6 +528,7 @@ export interface CombatNotification {
 }
 
 export interface MiniMapData {
+  theme: MapTheme;
   mapWidth: number;
   mapHeight: number;
   radarRadius: number;
@@ -430,7 +536,8 @@ export interface MiniMapData {
   cameraView: { x: number; y: number; width: number; height: number };
   floorZones: { x: number; y: number; w: number; h: number; kind: FloorZone['kind'] }[];
   obstacles: { x: number; y: number; w: number; h: number; kind: ObstacleKind }[];
-  enemies: { x: number; y: number; type: EnemyType }[];
+  enemies: { x: number; y: number; type: EnemyType; flareLit?: boolean }[];
+  flares: { x: number; y: number; radius: number }[];
   objectives: {
     x: number;
     y: number;
@@ -440,6 +547,15 @@ export interface MiniMapData {
     protectActive?: boolean;
   }[];
   pickups: { x: number; y: number; kind: PickupKind }[];
+  hazards: {
+    x: number;
+    y: number;
+    x2?: number;
+    y2?: number;
+    kind: HazardKind;
+    phase: HazardPhase;
+    radius: number;
+  }[];
 }
 
 export interface MissionSummary {

@@ -1,6 +1,6 @@
 import { WeaponId } from '../game/types';
 
-export type WeaponGlyphKind = WeaponId | 'grenade';
+export type WeaponGlyphKind = WeaponId | 'grenade' | 'flare';
 
 interface WeaponGlyphProps {
   kind: WeaponGlyphKind;
@@ -86,6 +86,23 @@ export function WeaponGlyph({ kind, className = 'w-14 h-5' }: WeaponGlyphProps) 
             stroke="#0f1419"
             strokeWidth="1.5"
           />
+        </svg>
+      );
+    case 'flare':
+      return (
+        <svg
+          viewBox="0 0 32 32"
+          fill="none"
+          aria-hidden="true"
+          className={className}
+        >
+          <path
+            d="M15.5 3L17.2 7.2L21.5 5.5L18.8 9.2L22.5 11.5H18L16 14L14 11.5H9.5L13.2 9.2L10.5 5.5L14.8 7.2L15.5 3Z"
+            fill="currentColor"
+          />
+          <rect x="12.5" y="13.5" width="7" height="14" rx="1.6" fill="currentColor" />
+          <rect x="12.5" y="16" width="7" height="2.4" fill="#0f1419" opacity="0.65" />
+          <rect x="12.5" y="21.5" width="7" height="1.8" fill="#0f1419" opacity="0.45" />
         </svg>
       );
   }

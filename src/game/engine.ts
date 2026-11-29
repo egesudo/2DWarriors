@@ -5,9 +5,11 @@ import {
   clamp,
   distance,
   hasLineOfSight,
+  pointToSegmentDistance,
   resolveActorMovement,
   segmentIntersectsCircle,
   segmentIntersectsRect,
+  segmentsIntersect,
 } from './collision';
 import { ENEMY_ARCHETYPES, MISSIONS, WEAPON_SLOTS, WEAPONS } from './config';
 import { InputManager } from './input';
@@ -21,9 +23,11 @@ import {
   Decal,
   DyingEnemy,
   EnemyEntity,
+  FlareEntity,
   FloatingText,
   GameSettings,
   GrenadeEntity,
+  Hazard,
   HudSnapshot,
   MissionConfig,
   MissionId,
@@ -68,9 +72,11 @@ export class GameEngine {
   private dyingEnemies: DyingEnemy[] = [];
   private obstacles: Obstacle[] = [];
   private objectiveNodes: ObjectiveNode[] = [];
+  private hazards: Hazard[] = [];
   private pickups: Pickup[] = [];
   private projectiles: Projectile[] = [];
   private grenades: GrenadeEntity[] = [];
+  private flares: FlareEntity[] = [];
   private particles: Particle[] = [];
   private decals: Decal[] = [];
   private floatingTexts: FloatingText[] = [];
@@ -125,6 +131,7 @@ export class GameEngine {
       onGrenadeAimStart: () => this.startGrenadeAim(),
       onGrenadeAimRelease: () => this.releaseGrenadeThrow(),
       onGrenadeAimCancel: () => this.cancelGrenadeAim(),
+      onFlareLaunch: () => this.launchFlare(),
       onPauseToggle: () => {
         if (!this.ended && this.running) {
           this.callbacks.onPauseToggle();
@@ -174,9 +181,16 @@ export class GameEngine {
       progress: 0,
       hitFlash: 0,
     }));
+    this.hazards = cfg.hazards.map((h) => ({
+      ...h,
+      tickTimer: 0,
+      audioTimer: (h.cycleOffset * 0.37) % 0.45,
+      rearmTimer: 0,
+    }));
     this.pickups = [];
     this.projectiles = [];
     this.grenades = [];
+    this.flares = [];
     this.particles = [];
     this.decals = [];
     this.floatingTexts = [];
@@ -206,6 +220,10 @@ export class GameEngine {
       },
       grenades: 3,
       maxGrenades: 4,
+      flares: 3,
+      maxFlares: 4,
+      flareCooldown: 0,
+      flareLaunchAnim: 0,
       reloading: false,
       reloadTimer: 0,
       reloadDuration: 1,
@@ -224,6 +242,11 @@ export class GameEngine {
       hitFlash: 0,
       invulnTimer: 0,
       walkPhase: 0,
+      hazardSlowTimer: 0,
+      hazardStunTimer: 0,
+      hazardDamageCooldown: 0,
+      shellInsertAnim: 0,
+      sprintDustTimer: 0,
     };
 
     this.navGrid = new NavGrid(cfg.mapWidth, cfg.mapHeight, this.obstacles);
@@ -349,6 +372,7 @@ export class GameEngine {
       }
     }
 
+    this.updateHazards(dt);
     this.updatePlayer(dt, nowMs);
     this.updateCamera(dt);
     this.updateObjectives(dt);
@@ -404,11 +428,45 @@ export class GameEngine {
         if (ev.isSniper) this.audio.playSniperShot();
         else if (ev.isBossShot) this.audio.playBossCannon();
         else this.audio.playShoot(ev.enemy.type === 'breacher' ? 'shotgun' : 'rifle', true);
+
+        ev.enemy.weaponRecoil =
+          ev.enemy.type === 'boss' || ev.enemy.type === 'heavy' ? 6.5 : 4.2;
+        if (!this.settings.reducedParticles && Math.random() < 0.7) {
+          const ejectAng = ev.enemy.angle + Math.PI * 0.5 + (Math.random() - 0.5) * 0.4;
+          const ejectSpd = 70 + Math.random() * 55;
+          const isEnemyShotgun = ev.enemy.type === 'breacher';
+          this.particles.push({
+            x: ev.enemy.x + Math.cos(ev.enemy.angle) * 5,
+            y: ev.enemy.y + Math.sin(ev.enemy.angle) * 5,
+            vx: Math.cos(ejectAng) * ejectSpd,
+            vy: Math.sin(ejectAng) * ejectSpd,
+            size: isEnemyShotgun ? 6.2 : 5,
+            color: isEnemyShotgun ? '#b91c1c' : '#d97706',
+            alpha: 0.9,
+            life: 0.22,
+            maxLife: 0.22,
+            drag: 0.06,
+            kind: 'casing',
+            casingKind: isEnemyShotgun ? 'shotgun_shell' : 'brass',
+            angle: Math.random() * Math.PI * 2,
+            spin: (Math.random() < 0.5 ? 1 : -1) * 16,
+          });
+        }
       }
     );
 
+    for (const en of this.enemies) {
+      if ((en.weaponRecoil ?? 0) > 0) {
+        en.weaponRecoil = Math.max(0, (en.weaponRecoil ?? 0) - dt * 26);
+      }
+      if ((en.hitStaggerTimer ?? 0) > 0) {
+        en.hitStaggerTimer = Math.max(0, (en.hitStaggerTimer ?? 0) - dt);
+      }
+    }
+
     this.updateProjectiles(dt);
     this.updateGrenades(dt);
+    this.updateFlares(dt);
     this.updateParticlesAndEffects(dt);
 
     const objStatus = this.missionManager.update(
@@ -433,8 +491,15 @@ export class GameEngine {
     p.weaponRecoilOffset = Math.max(0, p.weaponRecoilOffset - dt * 28);
     p.weaponSwitchAnim = Math.max(0, p.weaponSwitchAnim - dt / 0.18);
     p.grenadeThrowAnim = Math.max(0, p.grenadeThrowAnim - dt / 0.26);
+    p.flareCooldown = Math.max(0, p.flareCooldown - dt);
+    p.flareLaunchAnim = Math.max(0, p.flareLaunchAnim - dt / 0.24);
     p.hitFlash = Math.max(0, p.hitFlash - dt * 5);
     p.invulnTimer = Math.max(0, p.invulnTimer - dt);
+    p.hazardSlowTimer = Math.max(0, p.hazardSlowTimer - dt);
+    p.hazardStunTimer = Math.max(0, p.hazardStunTimer - dt);
+    p.hazardDamageCooldown = Math.max(0, p.hazardDamageCooldown - dt);
+    p.shellInsertAnim = Math.max(0, (p.shellInsertAnim ?? 0) - dt / 0.24);
+    p.sprintDustTimer = Math.max(0, (p.sprintDustTimer ?? 0) - dt);
 
     const mouseWorld = this.camera.screenToWorld(
       this.input.mouseScreenX,
@@ -461,6 +526,8 @@ export class GameEngine {
     else if (p.sprinting) speed *= 1.44;
     if (p.reloading) speed *= 0.85;
     if (p.grenadeAiming) speed *= 0.86;
+    if (p.hazardStunTimer > 0) speed *= 0.42;
+    else if (p.hazardSlowTimer > 0) speed *= 0.58;
 
     p.vx = move.x * speed;
     p.vy = move.y * speed;
@@ -469,6 +536,28 @@ export class GameEngine {
       p.walkPhase += dt * (p.sprinting ? 16 : 11);
       if (p.sprinting) {
         this.playerNoiseRadius = Math.max(this.playerNoiseRadius, 165);
+        if (!this.settings.reducedParticles && (p.sprintDustTimer ?? 0) <= 0) {
+          p.sprintDustTimer = 0.14;
+          const dustColor =
+            this.missionConfig.theme === 'desert'
+              ? '#c29b6b'
+              : this.missionConfig.theme === 'forest'
+              ? '#5c6b53'
+              : '#64748b';
+          this.particles.push({
+            x: p.x - move.x * 10 + (Math.random() - 0.5) * 8,
+            y: p.y - move.y * 10 + (Math.random() - 0.5) * 8,
+            vx: -move.x * (18 + Math.random() * 18) + (Math.random() - 0.5) * 18,
+            vy: -move.y * (18 + Math.random() * 18) + (Math.random() - 0.5) * 18,
+            size: 4.5 + Math.random() * 3,
+            color: dustColor,
+            alpha: 0.28,
+            life: 0.24,
+            maxLife: 0.24,
+            drag: 0.22,
+            kind: 'smoke',
+          });
+        }
       }
     }
 
@@ -517,22 +606,34 @@ export class GameEngine {
     if (p.reloading) {
       p.reloadTimer -= dt;
       if (p.reloadTimer <= 0) {
-        this.finishReload();
+        const reloadWeaponId = WEAPON_SLOTS[p.activeSlot - 1];
+        if (reloadWeaponId === 'shotgun') {
+          this.loadNextShotgunShell();
+        } else {
+          this.finishReload();
+        }
       }
     }
 
     if (!this.input.leftMouseDown) {
       this.semiTriggerLocked = false;
-    } else if (!p.reloading && !p.grenadeAiming) {
+    } else if (!p.grenadeAiming) {
       const weaponId = WEAPON_SLOTS[p.activeSlot - 1];
       const cfg = WEAPONS[weaponId];
-      if (cfg.fireMode === 'semi' && this.semiTriggerLocked) {
-        return;
+      if (p.reloading && weaponId === 'shotgun' && p.weapons.shotgun.mag > 0) {
+        p.reloading = false;
+        p.reloadTimer = 0;
+        this.pushHudSnapshot();
       }
-      if (nowMs - p.lastShotTimeMs >= cfg.fireRateMs) {
-        this.fireActiveWeapon(nowMs);
-        if (cfg.fireMode === 'semi') {
-          this.semiTriggerLocked = true;
+      if (!p.reloading) {
+        if (cfg.fireMode === 'semi' && this.semiTriggerLocked) {
+          return;
+        }
+        if (nowMs - p.lastShotTimeMs >= cfg.fireRateMs) {
+          this.fireActiveWeapon(nowMs);
+          if (cfg.fireMode === 'semi') {
+            this.semiTriggerLocked = true;
+          }
         }
       }
     }
@@ -648,16 +749,41 @@ export class GameEngine {
       }
     }
 
-    const ejectAngle = p.angle + Math.PI * 0.5 + (Math.random() - 0.5) * 0.4;
-    this.addDecal({
-      x: p.x + Math.cos(ejectAngle) * (10 + Math.random() * 10),
-      y: p.y + Math.sin(ejectAngle) * (10 + Math.random() * 10),
-      angle: Math.random() * Math.PI * 2,
-      kind: 'casing',
-      size: weaponId === 'shotgun' ? 7 : 5.5,
-      alpha: 0.78,
-      color: weaponId === 'shotgun' ? '#b91c1c' : '#d97706',
-    });
+    const ejectAngle = p.angle + Math.PI * 0.48 + (Math.random() - 0.5) * 0.45;
+    const casingKind = weaponId === 'shotgun' ? 'shotgun_shell' : 'brass';
+    const casingColor = weaponId === 'shotgun' ? '#b91c1c' : '#d97706';
+    const casingSize = weaponId === 'shotgun' ? 6.8 : 5.4;
+    if (this.settings.reducedParticles) {
+      this.addDecal({
+        x: p.x + Math.cos(ejectAngle) * (10 + Math.random() * 10),
+        y: p.y + Math.sin(ejectAngle) * (10 + Math.random() * 10),
+        angle: Math.random() * Math.PI * 2,
+        kind: 'casing',
+        casingKind,
+        size: casingSize,
+        alpha: 0.78,
+        color: casingColor,
+      });
+    } else {
+      const ejectSpeed = 90 + Math.random() * 65;
+      const casingLife = 0.24 + Math.random() * 0.08;
+      this.particles.push({
+        x: p.x + Math.cos(p.angle) * 6,
+        y: p.y + Math.sin(p.angle) * 6,
+        vx: Math.cos(ejectAngle) * ejectSpeed,
+        vy: Math.sin(ejectAngle) * ejectSpeed,
+        size: casingSize,
+        color: casingColor,
+        alpha: 0.95,
+        life: casingLife,
+        maxLife: casingLife,
+        drag: 0.05,
+        kind: 'casing',
+        casingKind,
+        angle: Math.random() * Math.PI * 2,
+        spin: (Math.random() < 0.5 ? 1 : -1) * (16 + Math.random() * 12),
+      });
+    }
 
     p.recoilBloom = Math.min(
       cfg.maxRecoilRad,
@@ -693,7 +819,7 @@ export class GameEngine {
     this.player.currentSpread =
       (this.player.ads ? nextCfg.adsSpreadRad : nextCfg.hipSpreadRad) +
       this.player.moveSpread;
-    this.audio.playReload(false);
+    this.audio.playWeaponSwitch(weaponId);
     this.pushHudSnapshot();
   }
 
@@ -708,10 +834,37 @@ export class GameEngine {
 
     if (inv.mag >= cfg.magSize || inv.reserve <= 0) return;
 
+    const reloadDur = weaponId === 'shotgun' ? 0.34 : cfg.reloadTimeSec;
     p.reloading = true;
-    p.reloadDuration = cfg.reloadTimeSec;
-    p.reloadTimer = cfg.reloadTimeSec;
-    this.audio.playReload(false);
+    p.reloadDuration = reloadDur;
+    p.reloadTimer = reloadDur;
+    if (weaponId === 'shotgun') {
+      p.shellInsertAnim = 1;
+    }
+    this.audio.playReload('start', weaponId);
+    this.pushHudSnapshot();
+  }
+
+  private loadNextShotgunShell(): void {
+    const p = this.player;
+    const cfg = WEAPONS.shotgun;
+    const inv = p.weapons.shotgun;
+
+    if (inv.mag < cfg.magSize && inv.reserve > 0) {
+      inv.mag += 1;
+      inv.reserve -= 1;
+      p.shellInsertAnim = 1;
+    }
+
+    if (inv.mag < cfg.magSize && inv.reserve > 0) {
+      p.reloadDuration = 0.34;
+      p.reloadTimer = 0.34;
+      this.audio.playReload('shell', 'shotgun');
+    } else {
+      p.reloading = false;
+      p.reloadTimer = 0;
+      this.audio.playReload('complete', 'shotgun');
+    }
     this.pushHudSnapshot();
   }
 
@@ -740,7 +893,7 @@ export class GameEngine {
       });
     }
 
-    this.audio.playReload(true);
+    this.audio.playReload('complete', weaponId);
     this.pushHudSnapshot();
   }
 
@@ -848,8 +1001,263 @@ export class GameEngine {
     this.pushHudSnapshot();
   }
 
+  private launchFlare(): void {
+    if (this.paused || this.ended) return;
+    const p = this.player;
+    if (p.flareCooldown > 0 || p.grenadeAiming) return;
+
+    if (p.flares <= 0) {
+      p.flareCooldown = 0.25;
+      this.audio.playEmptyClick();
+      this.spawnFloatingText(p.x, p.y - 24, 'NO FLARES', '#fb7185');
+      return;
+    }
+
+    p.flares--;
+    p.flareCooldown = 0.45;
+    p.flareLaunchAnim = 1;
+
+    const mouseWorld = this.camera.screenToWorld(
+      this.input.mouseScreenX,
+      this.input.mouseScreenY
+    );
+    const startX = p.x + Math.cos(p.angle) * 18;
+    const startY = p.y + Math.sin(p.angle) * 18;
+    const dx = mouseWorld.x - startX;
+    const dy = mouseWorld.y - startY;
+    const dist = Math.hypot(dx, dy);
+    const maxDist = 470;
+    const clampedDist = clamp(dist, 90, maxDist);
+    const dirAngle = dist > 1 ? Math.atan2(dy, dx) : p.angle;
+    const targetX = clamp(
+      startX + Math.cos(dirAngle) * clampedDist,
+      26,
+      this.missionConfig.mapWidth - 26
+    );
+    const targetY = clamp(
+      startY + Math.sin(dirAngle) * clampedDist,
+      26,
+      this.missionConfig.mapHeight - 26
+    );
+
+    const z0 = 14;
+    const vz0 = 145;
+    const gravity = 680;
+    const airTime = (vz0 + Math.sqrt(vz0 * vz0 + 2 * gravity * z0)) / gravity;
+
+    this.flares.push({
+      id: nextUid('fl'),
+      x: startX,
+      y: startY,
+      vx: (targetX - startX) / airTime,
+      vy: (targetY - startY) / airTime,
+      z: z0,
+      vz: vz0,
+      airborne: true,
+      bounced: false,
+      burnTimer: 12.0,
+      maxBurnTime: 12.0,
+      lightRadius: 295,
+      flickerSeed: Math.random() * 100,
+      rotation: dirAngle,
+      sparkTimer: 0,
+      trail: [{ x: startX, y: startY }],
+    });
+
+    // Quick-launch chemical muzzle pop sparks
+    for (let i = 0; i < 6; i++) {
+      const spAng = dirAngle + (Math.random() - 0.5) * 0.55;
+      const spd = 95 + Math.random() * 110;
+      const life = 0.16 + Math.random() * 0.12;
+      this.particles.push({
+        x: startX,
+        y: startY,
+        vx: Math.cos(spAng) * spd,
+        vy: Math.sin(spAng) * spd,
+        size: 2.6 + Math.random() * 1.8,
+        color: i % 2 === 0 ? '#fda4af' : '#fb923c',
+        alpha: 0.95,
+        life,
+        maxLife: life,
+        drag: 0.12,
+        kind: 'spark',
+      });
+    }
+
+    this.audio.playFlareLaunch();
+    this.pushHudSnapshot();
+  }
+
+  private updateFlares(dt: number): void {
+    for (const en of this.enemies) {
+      if ((en.flareLitTimer ?? 0) > 0) {
+        en.flareLitTimer = Math.max(0, (en.flareLitTimer ?? 0) - dt);
+      }
+    }
+
+    for (let i = this.flares.length - 1; i >= 0; i--) {
+      const fl = this.flares[i];
+      fl.burnTimer -= dt;
+      if (fl.burnTimer <= 0) {
+        this.flares.splice(i, 1);
+        continue;
+      }
+
+      fl.rotation += dt * (fl.airborne ? 13 : 2.5);
+      fl.vz -= 680 * dt;
+      fl.z += fl.vz * dt;
+      if (fl.z <= 0) {
+        fl.z = 0;
+        if (fl.airborne) {
+          fl.airborne = false;
+          fl.bounced = true;
+          fl.vz = 58;
+          fl.vx *= 0.28;
+          fl.vy *= 0.28;
+          this.audio.playFlareBounce();
+        } else {
+          fl.vz = Math.abs(fl.vz) > 22 ? -fl.vz * 0.3 : 0;
+          fl.vx *= 0.48;
+          fl.vy *= 0.48;
+        }
+      }
+
+      const nextX = clamp(fl.x + fl.vx * dt, 22, this.missionConfig.mapWidth - 22);
+      const nextY = clamp(fl.y + fl.vy * dt, 22, this.missionConfig.mapHeight - 22);
+      let deflected = false;
+
+      for (const obs of this.obstacles) {
+        if (obs.hp <= 0) continue;
+        if (fl.airborne && !obs.blocksSight && fl.z > 10) continue;
+        if (segmentIntersectsRect(fl.x, fl.y, nextX, fl.y, obs.x, obs.y, obs.w, obs.h)) {
+          fl.vx = -fl.vx * 0.42;
+          deflected = true;
+        }
+        if (segmentIntersectsRect(fl.x, fl.y, fl.x, nextY, obs.x, obs.y, obs.w, obs.h)) {
+          fl.vy = -fl.vy * 0.42;
+          deflected = true;
+        }
+      }
+
+      if (deflected) {
+        this.audio.playFlareBounce();
+      }
+
+      fl.x = clamp(fl.x + fl.vx * dt, 22, this.missionConfig.mapWidth - 22);
+      fl.y = clamp(fl.y + fl.vy * dt, 22, this.missionConfig.mapHeight - 22);
+
+      if (!fl.airborne) {
+        fl.vx *= Math.pow(0.03, dt);
+        fl.vy *= Math.pow(0.03, dt);
+      }
+
+      const lastTrail = fl.trail[fl.trail.length - 1];
+      if (!lastTrail || distance(fl.x, fl.y - fl.z, lastTrail.x, lastTrail.y) >= 8) {
+        fl.trail.push({ x: fl.x, y: fl.y - fl.z });
+        if (fl.trail.length > 14) fl.trail.shift();
+      }
+
+      // Crackling flare sparks & soft chemical smoke wisps
+      fl.sparkTimer -= dt;
+      if (fl.sparkTimer <= 0) {
+        fl.sparkTimer = this.settings.reducedParticles ? 0.11 : 0.045;
+        const sparkAng = Math.random() * Math.PI * 2;
+        const sparkSpd = 28 + Math.random() * 68;
+        const life = 0.18 + Math.random() * 0.16;
+        this.particles.push({
+          x: fl.x + (Math.random() - 0.5) * 4,
+          y: fl.y - fl.z + (Math.random() - 0.5) * 4,
+          vx: Math.cos(sparkAng) * sparkSpd,
+          vy: Math.sin(sparkAng) * sparkSpd - 18,
+          size: 2.2 + Math.random() * 1.8,
+          color: Math.random() > 0.35 ? '#fb7185' : '#fde68a',
+          alpha: 0.95,
+          life,
+          maxLife: life,
+          drag: 0.16,
+          kind: 'spark',
+        });
+
+        if (!this.settings.reducedParticles && Math.random() < 0.42) {
+          this.particles.push({
+            x: fl.x + (Math.random() - 0.5) * 5,
+            y: fl.y - fl.z - 2,
+            vx: (Math.random() - 0.5) * 16,
+            vy: -22 - Math.random() * 16,
+            size: 6 + Math.random() * 4,
+            color: 'rgba(253, 164, 175, 0.55)',
+            alpha: 0.32,
+            life: 0.45,
+            maxLife: 0.45,
+            drag: 0.35,
+            kind: 'smoke',
+          });
+        }
+      }
+
+      // Reveal enemies caught inside active illumination radius (blocked by sight-blocking cover)
+      const activeFade = Math.min(1, fl.burnTimer / 1.5);
+      const effectiveRadius = fl.lightRadius * 0.96 * (0.4 + 0.6 * activeFade);
+      for (const en of this.enemies) {
+        if (
+          distance(fl.x, fl.y, en.x, en.y) <= effectiveRadius &&
+          hasLineOfSight(fl.x, fl.y, en.x, en.y, this.obstacles)
+        ) {
+          en.flareLitTimer = 0.22;
+        }
+      }
+    }
+  }
+
   private handleInteractPress(): void {
     if (this.paused || this.ended) return;
+
+    // Check disarmable mechanical hazards (Forest tripwires & Proving Ground shock mines)
+    for (const hz of this.hazards) {
+      if (hz.kind === 'tripwire' && hz.phase === 'active') {
+        const seg = pointToSegmentDistance(
+          this.player.x,
+          this.player.y,
+          hz.x,
+          hz.y,
+          hz.x2 ?? hz.x,
+          hz.y2 ?? hz.y
+        );
+        if (seg.dist <= 58) {
+          hz.phase = 'disabled';
+          hz.rearmTimer = 0;
+          this.score += 75;
+          this.audio.playTrapDisarm({
+            listenerX: this.player.x,
+            listenerY: this.player.y,
+            sourceX: seg.closestX,
+            sourceY: seg.closestY,
+            maxRange: 400,
+          });
+          this.spawnFloatingText(seg.closestX, seg.closestY - 14, 'DISARMED +75', '#34d399');
+          this.pushHudSnapshot();
+          return;
+        }
+      } else if (hz.kind === 'shock_mine' && (hz.phase === 'active' || hz.phase === 'warning')) {
+        if (distance(this.player.x, this.player.y, hz.x, hz.y) <= 58) {
+          hz.phase = 'disabled';
+          hz.rearmTimer = 14;
+          hz.timer = 0;
+          this.score += 75;
+          this.audio.playTrapDisarm({
+            listenerX: this.player.x,
+            listenerY: this.player.y,
+            sourceX: hz.x,
+            sourceY: hz.y,
+            maxRange: 400,
+          });
+          this.spawnFloatingText(hz.x, hz.y - 14, 'DISABLED +75', '#34d399');
+          this.pushHudSnapshot();
+          return;
+        }
+      }
+    }
+
     for (let i = this.pickups.length - 1; i >= 0; i--) {
       const pk = this.pickups[i];
       if (distance(this.player.x, this.player.y, pk.x, pk.y) <= 58) {
@@ -941,7 +1349,16 @@ export class GameEngine {
       if (p.grenades < p.maxGrenades && Math.random() < 0.45) {
         p.grenades++;
       }
-      this.spawnFloatingText(p.x, p.y - 24, '+AMMO', '#fbbf24');
+      const restoredFlare = p.flares < p.maxFlares;
+      if (restoredFlare) {
+        p.flares = Math.min(p.maxFlares, p.flares + 1);
+      }
+      this.spawnFloatingText(
+        p.x,
+        p.y - 24,
+        restoredFlare ? '+AMMO · +1 FLARE' : '+AMMO',
+        restoredFlare ? '#fda4af' : '#fbbf24'
+      );
     }
 
     this.audio.playPickup();
@@ -1083,6 +1500,34 @@ export class GameEngine {
           this.projectiles.splice(i, 1);
           continue;
         }
+      }
+
+      let hitHazard: Hazard | null = null;
+      for (const hz of this.hazards) {
+        if (hz.kind === 'tripwire' && hz.phase === 'active') {
+          const x2 = hz.x2 ?? hz.x;
+          const y2 = hz.y2 ?? hz.y;
+          const wireHit = segmentsIntersect(pr.prevX, pr.prevY, nextX, nextY, hz.x, hz.y, x2, y2);
+          const stakeA = segmentIntersectsCircle(pr.prevX, pr.prevY, nextX, nextY, hz.x, hz.y, 11);
+          const stakeB = segmentIntersectsCircle(pr.prevX, pr.prevY, nextX, nextY, x2, y2, 11);
+          if (wireHit || (stakeA !== null && stakeA < bestObsT) || (stakeB !== null && stakeB < bestObsT)) {
+            hitHazard = hz;
+            break;
+          }
+        } else if (hz.kind === 'shock_mine' && (hz.phase === 'active' || hz.phase === 'warning')) {
+          const tMine = segmentIntersectsCircle(pr.prevX, pr.prevY, nextX, nextY, hz.x, hz.y, 16);
+          if (tMine !== null && tMine < bestObsT) {
+            hitHazard = hz;
+            break;
+          }
+        }
+      }
+
+      if (hitHazard) {
+        if (pr.fromPlayer) this.shotsHit++;
+        this.triggerHazardExplosion(hitHazard);
+        this.projectiles.splice(i, 1);
+        continue;
       }
 
       if (hitObs) {
@@ -1238,6 +1683,26 @@ export class GameEngine {
       kind: 'ring',
     });
 
+    const fireballCount = this.settings.reducedParticles ? 3 : 6;
+    for (let i = 0; i < fireballCount; i++) {
+      const ang = (i / fireballCount) * Math.PI * 2 + Math.random() * 0.6;
+      const spd = 25 + Math.random() * 75;
+      const life = 0.22 + Math.random() * 0.14;
+      this.particles.push({
+        x: x + Math.cos(ang) * 6,
+        y: y + Math.sin(ang) * 6,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: 18 + Math.random() * 11,
+        color: i % 3 === 0 ? '#fef08a' : i % 2 === 0 ? '#fb923c' : '#ea580c',
+        alpha: 0.9,
+        life,
+        maxLife: life,
+        drag: 0.18,
+        kind: 'fireball',
+      });
+    }
+
     const sparkCount = this.settings.reducedParticles ? 10 : 28;
     for (let i = 0; i < sparkCount; i++) {
       const ang = Math.random() * Math.PI * 2;
@@ -1256,22 +1721,44 @@ export class GameEngine {
         kind: 'spark',
       });
     }
-    const smokeCount = this.settings.reducedParticles ? 5 : 14;
+    const smokeCount = this.settings.reducedParticles ? 4 : 11;
     for (let i = 0; i < smokeCount; i++) {
       const ang = Math.random() * Math.PI * 2;
-      const spd = 25 + Math.random() * 85;
+      const spd = 32 + Math.random() * 92;
       this.particles.push({
         x,
         y,
         vx: Math.cos(ang) * spd,
         vy: Math.sin(ang) * spd,
-        size: 16 + Math.random() * 14,
+        size: 14 + Math.random() * 12,
         color: i % 2 === 0 ? '#334155' : '#475569',
-        alpha: 0.6,
-        life: 0.65 + Math.random() * 0.5,
-        maxLife: 1.15,
-        drag: 0.2,
+        alpha: 0.44,
+        life: 0.55 + Math.random() * 0.4,
+        maxLife: 0.95,
+        drag: 0.18,
         kind: 'smoke',
+      });
+    }
+
+    const debrisCount = this.settings.reducedParticles ? 3 : 9;
+    for (let i = 0; i < debrisCount; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 140 + Math.random() * 210;
+      const life = 0.32 + Math.random() * 0.24;
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: 3.5 + Math.random() * 3.5,
+        color: i % 3 === 0 ? '#78350f' : i % 2 === 0 ? '#334155' : '#475569',
+        alpha: 0.92,
+        life,
+        maxLife: life,
+        drag: 0.14,
+        kind: 'debris',
+        angle: Math.random() * Math.PI * 2,
+        spin: (Math.random() < 0.5 ? 1 : -1) * (10 + Math.random() * 14),
       });
     }
 
@@ -1312,29 +1799,79 @@ export class GameEngine {
         this.damagePlayer(Math.round(maxDamage * 0.55 * falloff), 0.5, x, y);
       }
     }
+
+    for (const hz of this.hazards) {
+      if (hz.kind === 'tripwire' && hz.phase === 'active') {
+        const seg = pointToSegmentDistance(x, y, hz.x, hz.y, hz.x2 ?? hz.x, hz.y2 ?? hz.y);
+        if (seg.dist <= radius) {
+          this.triggerHazardExplosion(hz);
+        }
+      } else if (hz.kind === 'shock_mine' && (hz.phase === 'active' || hz.phase === 'warning')) {
+        if (distance(x, y, hz.x, hz.y) <= radius) {
+          this.triggerHazardExplosion(hz);
+        }
+      }
+    }
   }
 
   private damageObstacle(obs: Obstacle, dmg: number, hx: number, hy: number): void {
     obs.hitFlash = 0.12;
-    const isWood = obs.kind === 'wood_crate';
-    const isDusty = obs.kind === 'concrete_wall' || obs.kind === 'sandbag';
-    this.spawnImpactSparks(
-      hx,
-      hy,
-      isWood ? '#b45309' : obs.kind === 'fuel_barrel' ? '#fbbf24' : '#cbd5e1',
-      5
-    );
-    if (isDusty && !this.settings.reducedParticles) {
+    const isWood = obs.kind === 'wood_crate' || obs.kind === 'tree' || obs.kind === 'fallen_log';
+    const isStone =
+      obs.kind === 'concrete_wall' ||
+      obs.kind === 'sandbag' ||
+      obs.kind === 'rubble' ||
+      obs.kind === 'desert_rock' ||
+      obs.kind === 'forest_rock';
+    const isMetal =
+      obs.kind === 'vehicle_wreck' ||
+      obs.kind === 'machinery' ||
+      obs.kind === 'container_olive' ||
+      obs.kind === 'container_slate' ||
+      obs.kind === 'fuel_barrel';
+
+    const sparkColor = isWood
+      ? '#92400e'
+      : isMetal
+      ? '#fde047'
+      : obs.kind === 'desert_rock'
+      ? '#d6b384'
+      : '#cbd5e1';
+
+    this.spawnImpactSparks(hx, hy, sparkColor, isMetal ? 7 : 5);
+    if (!this.settings.reducedParticles && Math.random() < 0.45) {
+      const chipTtl = 10 + Math.random() * 4;
+      this.addDecal({
+        x: hx + (Math.random() - 0.5) * 6,
+        y: hy + (Math.random() - 0.5) * 6,
+        angle: Math.random() * Math.PI * 2,
+        kind: isWood ? 'splinter' : 'chip',
+        size: isWood ? 6 + Math.random() * 4 : 3 + Math.random() * 2.5,
+        alpha: 0.58,
+        color: isWood ? '#78552b' : isMetal ? '#64748b' : '#475569',
+        ttl: chipTtl,
+        maxTtl: chipTtl,
+      });
+    }
+    if (isStone && !this.settings.reducedParticles) {
+      const dustColor =
+        obs.kind === 'desert_rock'
+          ? '#c29b6b'
+          : obs.kind === 'sandbag'
+          ? '#a8a29e'
+          : obs.kind === 'forest_rock'
+          ? '#6b7280'
+          : '#94a3b8';
       this.particles.push({
         x: hx,
         y: hy,
-        vx: (Math.random() - 0.5) * 35,
-        vy: (Math.random() - 0.5) * 35,
+        vx: (Math.random() - 0.5) * 38,
+        vy: (Math.random() - 0.5) * 38,
         size: 5 + Math.random() * 4,
-        color: obs.kind === 'sandbag' ? '#a8a29e' : '#94a3b8',
-        alpha: 0.42,
-        life: 0.28,
-        maxLife: 0.28,
+        color: dustColor,
+        alpha: 0.36,
+        life: 0.26,
+        maxLife: 0.26,
         drag: 0.16,
         kind: 'smoke',
       });
@@ -1404,6 +1941,7 @@ export class GameEngine {
   ): void {
     en.hp -= dmg;
     en.hitFlash = 0.14;
+    en.hitStaggerTimer = 0.15;
     en.alerted = true;
     en.lastKnownPlayerPos = { x: this.player.x, y: this.player.y };
 
@@ -1413,18 +1951,77 @@ export class GameEngine {
     this.hitMarkerKill = killed;
     this.audio.playHitMarker(killed);
     this.spawnImpactSparks(hx, hy, '#fca5a5', killed ? 5 : 2);
-    this.spawnBloodSpray(hx, hy, hitDir, killed ? 9 : 4);
+    this.spawnBloodSpray(hx, hy, hitDir, killed ? 12 : 4);
+
+    if (!killed && en.type !== 'boss') {
+      const stagger = Math.min(7.5, 2 + dmg * 0.075);
+      const staggered = resolveActorMovement(
+        en.x + Math.cos(hitDir) * stagger,
+        en.y + Math.sin(hitDir) * stagger,
+        en.radius,
+        this.obstacles,
+        this.missionConfig.mapWidth,
+        this.missionConfig.mapHeight
+      );
+      en.x = staggered.x;
+      en.y = staggered.y;
+    }
 
     if (killed || Math.random() < 0.55) {
+      const ttl = killed ? 20 + Math.random() * 5 : 14 + Math.random() * 5;
       this.addDecal({
         x: en.x + Math.cos(hitDir) * (8 + Math.random() * 12),
         y: en.y + Math.sin(hitDir) * (8 + Math.random() * 12),
         angle: hitDir + (Math.random() - 0.5) * 0.5,
         kind: 'blood',
         size: killed ? 8 + Math.random() * 5 : 4.5 + Math.random() * 3,
-        alpha: killed ? 0.52 : 0.36,
+        alpha: killed ? 0.56 : 0.38,
         stretch: 1.45 + Math.random() * 0.7,
+        ttl,
+        maxTtl: ttl,
       });
+    }
+
+    if (killed) {
+      const puddleTtl = 19 + Math.random() * 6;
+      this.addDecal({
+        x: en.x + Math.cos(hitDir) * 5,
+        y: en.y + Math.sin(hitDir) * 5,
+        angle: hitDir,
+        kind: 'puddle',
+        size: en.type === 'boss' ? 34 : en.type === 'heavy' ? 24 : 20,
+        alpha: 0.74,
+        seed: Math.random() * 100,
+        ttl: puddleTtl,
+        maxTtl: puddleTtl,
+      });
+
+      // Wall/cover proximity splatter when killed near solid obstacles
+      for (const obs of this.obstacles) {
+        if (obs.hp <= 0 || !obs.blocksBullets) continue;
+        const cx = clamp(en.x, obs.x, obs.x + obs.w);
+        const cy = clamp(en.y, obs.y, obs.y + obs.h);
+        const distToWall = Math.hypot(en.x - cx, en.y - cy);
+        if (distToWall <= en.radius + 44) {
+          const wallAngle = Math.atan2(cy - en.y, cx - en.x);
+          const splatCount = this.settings.reducedParticles ? 1 : 3;
+          for (let s = 0; s < splatCount; s++) {
+            const wallTtl = 18 + Math.random() * 6;
+            this.addDecal({
+              x: cx + (Math.random() - 0.5) * 14,
+              y: cy + (Math.random() - 0.5) * 14,
+              angle: wallAngle + (Math.random() - 0.5) * 0.5,
+              kind: 'blood',
+              size: 4 + Math.random() * 3.5,
+              alpha: 0.66,
+              stretch: 1.5,
+              ttl: wallTtl,
+              maxTtl: wallTtl,
+            });
+          }
+          break;
+        }
+      }
     }
 
     if (this.settings.showDamageNumbers) {
@@ -1560,8 +2157,8 @@ export class GameEngine {
   private spawnBloodSpray(x: number, y: number, angle: number, count: number): void {
     const actualCount = this.settings.reducedParticles ? Math.max(2, Math.ceil(count * 0.45)) : count;
     for (let i = 0; i < actualCount; i++) {
-      const ang = angle + (Math.random() - 0.5) * 1.05;
-      const spd = 75 + Math.random() * 175;
+      const ang = angle + (Math.random() - 0.5) * 1.1;
+      const spd = 85 + Math.random() * 195;
       this.particles.push({
         x,
         y,
@@ -1570,10 +2167,11 @@ export class GameEngine {
         size: 2.2 + Math.random() * 2.8,
         color: i % 2 === 0 ? '#dc2626' : '#991b1b',
         alpha: 0.92,
-        life: 0.18 + Math.random() * 0.16,
-        maxLife: 0.34,
+        life: 0.2 + Math.random() * 0.18,
+        maxLife: 0.38,
         drag: 0.08,
         kind: 'blood',
+        depositDrop: !this.settings.reducedParticles || i % 2 === 0,
       });
     }
   }
@@ -1605,14 +2203,29 @@ export class GameEngine {
 
   private addDecal(d: Decal): void {
     this.decals.push(d);
-    if (this.decals.length > 180) {
-      this.decals.shift();
+    if (this.decals.length > 260) {
+      const pruneIdx = this.decals.findIndex((item) => item.kind !== 'puddle');
+      if (pruneIdx !== -1) {
+        this.decals.splice(pruneIdx, 1);
+      } else {
+        this.decals.shift();
+      }
     }
   }
 
   private updateParticlesAndEffects(dt: number): void {
     for (const obs of this.obstacles) {
       obs.hitFlash = Math.max(0, obs.hitFlash - dt);
+    }
+
+    for (let i = this.decals.length - 1; i >= 0; i--) {
+      const d = this.decals[i];
+      if (d.ttl !== undefined) {
+        d.ttl -= dt;
+        if (d.ttl <= 0) {
+          this.decals.splice(i, 1);
+        }
+      }
     }
 
     for (let i = this.dyingEnemies.length - 1; i >= 0; i--) {
@@ -1626,15 +2239,6 @@ export class GameEngine {
         de.angle += de.spinRate * dt;
       }
       if (de.elapsed >= de.collapseDur + de.lingerDur + de.fadeDur) {
-        this.addDecal({
-          x: de.x,
-          y: de.y,
-          angle: de.knockAngle,
-          kind: 'blood',
-          size: de.bloodSize * 0.72,
-          alpha: 0.32,
-          stretch: 1.2,
-        });
         this.dyingEnemies.splice(i, 1);
       }
     }
@@ -1642,14 +2246,86 @@ export class GameEngine {
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const pt = this.particles[i];
       pt.life -= dt;
-      if (pt.life <= 0) {
-        this.particles.splice(i, 1);
-        continue;
+      const nextX = pt.x + pt.vx * dt;
+      const nextY = pt.y + pt.vy * dt;
+
+      if (pt.kind === 'blood') {
+        let hitWall = false;
+        for (const obs of this.obstacles) {
+          if (obs.hp <= 0 || !obs.blocksBullets) continue;
+          const hit = segmentIntersectsRect(pt.x, pt.y, nextX, nextY, obs.x, obs.y, obs.w, obs.h);
+          if (hit) {
+            const wallTtl = 18 + Math.random() * 6;
+            this.addDecal({
+              x: hit.x,
+              y: hit.y,
+              angle: Math.atan2(pt.vy, pt.vx),
+              kind: 'blood',
+              size: 3.4 + Math.random() * 2.6,
+              alpha: 0.68,
+              stretch: 1.45,
+              ttl: wallTtl,
+              maxTtl: wallTtl,
+            });
+            pt.x = hit.x;
+            pt.y = hit.y;
+            pt.vx *= -0.15;
+            pt.vy *= -0.15;
+            pt.depositDrop = false;
+            hitWall = true;
+            break;
+          }
+        }
+        if (!hitWall) {
+          pt.x = nextX;
+          pt.y = nextY;
+        }
+      } else {
+        pt.x = nextX;
+        pt.y = nextY;
       }
-      pt.x += pt.vx * dt;
-      pt.y += pt.vy * dt;
+
       pt.vx *= Math.pow(pt.drag, dt);
       pt.vy *= Math.pow(pt.drag, dt);
+      if (pt.spin !== undefined && pt.angle !== undefined) {
+        pt.angle += pt.spin * dt;
+      }
+
+      if (
+        pt.kind === 'blood' &&
+        pt.depositDrop &&
+        (Math.hypot(pt.vx, pt.vy) < 45 || pt.life <= 0)
+      ) {
+        const dropTtl = 16 + Math.random() * 6;
+        this.addDecal({
+          x: pt.x,
+          y: pt.y,
+          angle: Math.atan2(pt.vy, pt.vx),
+          kind: 'blood',
+          size: 2.8 + Math.random() * 2.4,
+          alpha: 0.56,
+          stretch: 1.3,
+          ttl: dropTtl,
+          maxTtl: dropTtl,
+        });
+        pt.depositDrop = false;
+      }
+
+      if (pt.life <= 0) {
+        if (pt.kind === 'casing') {
+          this.addDecal({
+            x: clamp(pt.x, 16, this.missionConfig.mapWidth - 16),
+            y: clamp(pt.y, 16, this.missionConfig.mapHeight - 16),
+            angle: pt.angle ?? Math.random() * Math.PI * 2,
+            kind: 'casing',
+            casingKind: pt.casingKind,
+            size: pt.size,
+            alpha: 0.78,
+            color: pt.color,
+          });
+        }
+        this.particles.splice(i, 1);
+      }
     }
 
     for (let i = this.floatingTexts.length - 1; i >= 0; i--) {
@@ -1667,6 +2343,462 @@ export class GameEngine {
       ind.life -= dt;
       if (ind.life <= 0) {
         this.damageIndicators.splice(i, 1);
+      }
+    }
+  }
+
+  private updateHazards(dt: number): void {
+    const p = this.player;
+
+    for (const hz of this.hazards) {
+      hz.tickTimer = Math.max(0, hz.tickTimer - dt);
+      hz.audioTimer = Math.max(0, hz.audioTimer - dt);
+
+      if (hz.kind === 'steam_vent') {
+        hz.timer += dt;
+        const cycle = hz.timer % 6.7;
+        const nextPhase = cycle < 3.4 ? 'idle' : cycle < 4.5 ? 'warning' : 'active';
+        if (nextPhase !== hz.phase) {
+          hz.phase = nextPhase;
+          if (nextPhase === 'warning') {
+            hz.audioTimer = 0.25;
+            this.audio.playSteamHiss({
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: hz.x,
+              sourceY: hz.y,
+              maxRange: 700,
+              boostRadius: hz.radius,
+            });
+          } else if (nextPhase === 'active') {
+            hz.audioTimer = 0;
+          }
+        }
+
+        if (hz.phase === 'idle') {
+          if (hz.audioTimer <= 0) {
+            hz.audioTimer = 1.35;
+            this.audio.playSteamValveTick({
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: hz.x,
+              sourceY: hz.y,
+              maxRange: 320,
+            });
+          }
+        } else if (hz.phase === 'warning') {
+          if (!this.settings.reducedParticles && Math.random() < dt * 8) {
+            this.particles.push({
+              x: hz.x + (Math.random() - 0.5) * 26,
+              y: hz.y + (Math.random() - 0.5) * 26,
+              vx: (Math.random() - 0.5) * 35,
+              vy: -25 - Math.random() * 25,
+              size: 5 + Math.random() * 4,
+              color: '#cbd5e1',
+              alpha: 0.35,
+              life: 0.35,
+              maxLife: 0.35,
+              drag: 0.2,
+              kind: 'smoke',
+            });
+          }
+        } else if (hz.phase === 'active') {
+          if (hz.audioTimer <= 0) {
+            hz.audioTimer = 0.28;
+            this.audio.playSteamVentActive({
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: hz.x,
+              sourceY: hz.y,
+              maxRange: 620,
+              boostRadius: hz.radius,
+            });
+          }
+          if (Math.random() < dt * (this.settings.reducedParticles ? 6 : 16)) {
+            const ang = Math.random() * Math.PI * 2;
+            const spd = 25 + Math.random() * 55;
+            this.particles.push({
+              x: hz.x + (Math.random() - 0.5) * 18,
+              y: hz.y + (Math.random() - 0.5) * 18,
+              vx: Math.cos(ang) * spd,
+              vy: Math.sin(ang) * spd - 18,
+              size: 10 + Math.random() * 10,
+              color: '#e2e8f0',
+              alpha: 0.42,
+              life: 0.45,
+              maxLife: 0.45,
+              drag: 0.14,
+              kind: 'smoke',
+            });
+          }
+
+          if (hz.tickTimer <= 0) {
+            hz.tickTimer = 0.42;
+            if (distance(p.x, p.y, hz.x, hz.y) <= hz.radius + p.radius * 0.5) {
+              this.applyHazardDamagePlayer(8, hz.x, hz.y);
+              p.hazardSlowTimer = Math.max(p.hazardSlowTimer, 0.28);
+            }
+            for (let i = this.enemies.length - 1; i >= 0; i--) {
+              const en = this.enemies[i];
+              if (distance(en.x, en.y, hz.x, hz.y) <= hz.radius + en.radius * 0.5) {
+                this.damageEnemy(en, 11, en.x, en.y, Math.atan2(en.y - hz.y, en.x - hz.x));
+                en.hazardSlowTimer = Math.max(en.hazardSlowTimer ?? 0, 0.3);
+              }
+            }
+          }
+        }
+      } else if (hz.kind === 'sand_pit') {
+        if (!this.settings.reducedParticles && Math.random() < dt * 4) {
+          const ang = Math.random() * Math.PI * 2;
+          const r = hz.radius * (0.35 + Math.random() * 0.55);
+          this.particles.push({
+            x: hz.x + Math.cos(ang) * r,
+            y: hz.y + Math.sin(ang) * r,
+            vx: -Math.sin(ang) * 42 - Math.cos(ang) * 18,
+            vy: Math.cos(ang) * 42 - Math.sin(ang) * 18,
+            size: 3 + Math.random() * 2.5,
+            color: '#d6b384',
+            alpha: 0.4,
+            life: 0.42,
+            maxLife: 0.42,
+            drag: 0.3,
+            kind: 'smoke',
+          });
+        }
+
+        const dp = distance(p.x, p.y, hz.x, hz.y);
+        if (hz.audioTimer <= 0) {
+          if (dp <= 380) {
+            const insidePit = dp <= hz.radius;
+            hz.audioTimer = insidePit ? 0.36 : 0.65;
+            this.audio.playSandSwirl(insidePit ? 1.0 : 0.48, {
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: hz.x,
+              sourceY: hz.y,
+              maxRange: 380,
+              boostRadius: hz.radius,
+            });
+          } else {
+            hz.audioTimer = 0.4;
+          }
+        }
+        if (dp <= hz.radius) {
+          p.hazardSlowTimer = Math.max(p.hazardSlowTimer, 0.14);
+          if (p.sprinting) {
+            p.stamina = Math.max(0, p.stamina - dt * 14);
+          }
+          if (dp > 8) {
+            const pull = (1 - dp / hz.radius) * 34 + 12;
+            const nx = (hz.x - p.x) / dp;
+            const ny = (hz.y - p.y) / dp;
+            const pulled = resolveActorMovement(
+              p.x + nx * pull * dt,
+              p.y + ny * pull * dt,
+              p.radius,
+              this.obstacles,
+              this.missionConfig.mapWidth,
+              this.missionConfig.mapHeight
+            );
+            p.x = pulled.x;
+            p.y = pulled.y;
+          }
+        }
+
+        for (const en of this.enemies) {
+          const de = distance(en.x, en.y, hz.x, hz.y);
+          if (de <= hz.radius) {
+            en.hazardSlowTimer = Math.max(en.hazardSlowTimer ?? 0, 0.16);
+            if (de > 8) {
+              const pull = (1 - de / hz.radius) * 30 + 10;
+              const nx = (hz.x - en.x) / de;
+              const ny = (hz.y - en.y) / de;
+              const pulled = resolveActorMovement(
+                en.x + nx * pull * dt,
+                en.y + ny * pull * dt,
+                en.radius,
+                this.obstacles,
+                this.missionConfig.mapWidth,
+                this.missionConfig.mapHeight
+              );
+              en.x = pulled.x;
+              en.y = pulled.y;
+            }
+          }
+        }
+      } else if (hz.kind === 'power_line') {
+        hz.timer += dt;
+        const cycle = hz.timer % 5.55;
+        const nextPhase = cycle < 3.0 ? 'idle' : cycle < 3.95 ? 'warning' : 'active';
+        const mx = (hz.x + (hz.x2 ?? hz.x)) * 0.5;
+        const my = (hz.y + (hz.y2 ?? hz.y)) * 0.5;
+        const pSeg = pointToSegmentDistance(p.x, p.y, hz.x, hz.y, hz.x2 ?? hz.x, hz.y2 ?? hz.y);
+
+        if (nextPhase !== hz.phase) {
+          hz.phase = nextPhase;
+          if (nextPhase === 'active') {
+            hz.audioTimer = 0.22;
+            this.audio.playElectricZap({
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: pSeg.closestX,
+              sourceY: pSeg.closestY,
+              maxRange: 780,
+              boostRadius: hz.radius,
+            });
+          } else if (nextPhase === 'warning') {
+            hz.audioTimer = 0;
+          }
+        }
+
+        if (hz.phase === 'idle') {
+          if (hz.audioTimer <= 0) {
+            hz.audioTimer = 0.9;
+            this.audio.playPowerHum(false, {
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: pSeg.closestX,
+              sourceY: pSeg.closestY,
+              maxRange: 320,
+            });
+          }
+        } else if (hz.phase === 'warning') {
+          if (hz.audioTimer <= 0) {
+            hz.audioTimer = 0.32;
+            this.audio.playPowerHum(true, {
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: pSeg.closestX,
+              sourceY: pSeg.closestY,
+              maxRange: 440,
+              boostRadius: hz.radius,
+            });
+          }
+          if (!this.settings.reducedParticles && Math.random() < dt * 7) {
+            this.spawnImpactSparks(
+              hz.x + ((hz.x2 ?? hz.x) - hz.x) * Math.random(),
+              hz.y + ((hz.y2 ?? hz.y) - hz.y) * Math.random(),
+              '#38bdf8',
+              1
+            );
+          }
+        } else if (hz.phase === 'active') {
+          if (hz.audioTimer <= 0) {
+            hz.audioTimer = 0.24;
+            this.audio.playElectricArcLoop({
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: pSeg.closestX,
+              sourceY: pSeg.closestY,
+              maxRange: 540,
+              boostRadius: hz.radius,
+            });
+          }
+          if (!this.settings.reducedParticles && Math.random() < dt * 10) {
+            this.spawnImpactSparks(
+              mx + (Math.random() - 0.5) * hz.radius,
+              my + (Math.random() - 0.5) * hz.radius,
+              '#7dd3fc',
+              1
+            );
+          }
+
+          if ((pSeg.dist <= hz.radius || distance(p.x, p.y, mx, my) <= hz.radius) && p.hazardDamageCooldown <= 0) {
+            p.hazardDamageCooldown = 0.55;
+            p.hazardStunTimer = Math.max(p.hazardStunTimer, 0.45);
+            this.applyHazardDamagePlayer(14, mx, my);
+            this.spawnImpactSparks(p.x, p.y, '#38bdf8', 5);
+          }
+
+          for (let i = this.enemies.length - 1; i >= 0; i--) {
+            const en = this.enemies[i];
+            const eSeg = pointToSegmentDistance(en.x, en.y, hz.x, hz.y, hz.x2 ?? hz.x, hz.y2 ?? hz.y);
+            if (
+              (eSeg.dist <= hz.radius || distance(en.x, en.y, mx, my) <= hz.radius) &&
+              (en.hazardDamageCooldown ?? 0) <= 0
+            ) {
+              en.hazardDamageCooldown = 0.55;
+              en.hazardStunTimer = Math.max(en.hazardStunTimer ?? 0, 0.55);
+              this.spawnImpactSparks(en.x, en.y, '#38bdf8', 5);
+              this.damageEnemy(en, 22, en.x, en.y, Math.atan2(en.y - my, en.x - mx));
+            }
+          }
+        }
+      } else if (hz.kind === 'tripwire') {
+        if (hz.phase !== 'active') continue;
+        const x2 = hz.x2 ?? hz.x;
+        const y2 = hz.y2 ?? hz.y;
+        const pSeg = pointToSegmentDistance(p.x, p.y, hz.x, hz.y, x2, y2);
+
+        if (hz.audioTimer <= 0) {
+          if (pSeg.dist <= 280) {
+            hz.audioTimer = 0.24 + Math.min(0.45, (pSeg.dist / 280) * 0.45);
+            this.audio.playTripwireBuzz({
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: pSeg.closestX,
+              sourceY: pSeg.closestY,
+              maxRange: 280,
+              boostRadius: 85,
+            });
+          } else {
+            hz.audioTimer = 0.35;
+          }
+        }
+
+        let tripped = pSeg.dist <= p.radius + 7;
+        if (!tripped) {
+          for (const en of this.enemies) {
+            if (pointToSegmentDistance(en.x, en.y, hz.x, hz.y, x2, y2).dist <= en.radius + 7) {
+              tripped = true;
+              break;
+            }
+          }
+        }
+        if (tripped) {
+          this.triggerHazardExplosion(hz);
+        }
+      } else if (hz.kind === 'shock_mine') {
+        if (hz.phase === 'disabled') {
+          if (hz.rearmTimer > 0) {
+            hz.rearmTimer -= dt;
+            if (hz.rearmTimer <= 0) {
+              hz.rearmTimer = 0;
+              hz.phase = 'active';
+              hz.timer = 0;
+              hz.audioTimer = 0.25;
+            }
+          }
+        } else if (hz.phase === 'active') {
+          const dp = distance(p.x, p.y, hz.x, hz.y);
+          if (hz.audioTimer <= 0) {
+            if (dp <= 310) {
+              hz.audioTimer = 0.42 + (dp / 310) * 0.55;
+              this.audio.playMineTick(false, {
+                listenerX: p.x,
+                listenerY: p.y,
+                sourceX: hz.x,
+                sourceY: hz.y,
+                maxRange: 310,
+                boostRadius: 90,
+              });
+            } else {
+              hz.audioTimer = 0.35;
+            }
+          }
+
+          let triggered = dp <= 38;
+          if (!triggered) {
+            for (const en of this.enemies) {
+              if (distance(en.x, en.y, hz.x, hz.y) <= 38) {
+                triggered = true;
+                break;
+              }
+            }
+          }
+          if (triggered) {
+            hz.phase = 'warning';
+            hz.timer = 0.55;
+            hz.audioTimer = 0.13;
+            this.audio.playMineChirp({
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: hz.x,
+              sourceY: hz.y,
+              maxRange: 640,
+              boostRadius: 95,
+            });
+          }
+        } else if (hz.phase === 'warning') {
+          hz.timer -= dt;
+          if (hz.audioTimer <= 0 && hz.timer > 0) {
+            hz.audioTimer = Math.max(0.08, 0.08 + (hz.timer / 0.55) * 0.08);
+            this.audio.playMineTick(true, {
+              listenerX: p.x,
+              listenerY: p.y,
+              sourceX: hz.x,
+              sourceY: hz.y,
+              maxRange: 480,
+              boostRadius: 110,
+            });
+          }
+          if (hz.timer <= 0) {
+            this.triggerHazardExplosion(hz);
+          }
+        }
+      }
+    }
+  }
+
+  private applyHazardDamagePlayer(dmg: number, srcX: number, srcY: number): void {
+    const prevInvuln = this.player.invulnTimer;
+    this.player.invulnTimer = 0;
+    this.damagePlayer(dmg, 0.4, srcX, srcY);
+    this.player.invulnTimer = Math.max(prevInvuln, 0.08);
+  }
+
+  private triggerHazardExplosion(hz: Hazard): void {
+    if (hz.kind === 'tripwire') {
+      if (hz.phase !== 'active') return;
+      hz.phase = 'triggered';
+      hz.rearmTimer = 0;
+      const mx = (hz.x + (hz.x2 ?? hz.x)) * 0.5;
+      const my = (hz.y + (hz.y2 ?? hz.y)) * 0.5;
+      this.detonateExplosion(mx, my, hz.radius, 115, true);
+    } else if (hz.kind === 'shock_mine') {
+      if (hz.phase === 'disabled' || hz.phase === 'triggered') return;
+      hz.phase = 'disabled';
+      hz.rearmTimer = 14;
+      hz.timer = 0;
+
+      this.audio.playShockBlast({
+        listenerX: this.player.x,
+        listenerY: this.player.y,
+        sourceX: hz.x,
+        sourceY: hz.y,
+        maxRange: 860,
+        boostRadius: hz.radius,
+      });
+      this.camera.addShake(8, this.settings.screenShake);
+      this.addDecal({
+        x: hz.x,
+        y: hz.y,
+        angle: Math.random() * Math.PI * 2,
+        kind: 'scorch',
+        size: hz.radius * 0.35,
+        alpha: 0.72,
+      });
+
+      this.particles.push({
+        x: hz.x,
+        y: hz.y,
+        vx: 0,
+        vy: 0,
+        size: hz.radius,
+        color: '#38bdf8',
+        alpha: 0.9,
+        life: 0.32,
+        maxLife: 0.32,
+        drag: 1,
+        kind: 'ring',
+      });
+      this.spawnImpactSparks(hz.x, hz.y, '#7dd3fc', 14);
+
+      for (let i = this.enemies.length - 1; i >= 0; i--) {
+        const en = this.enemies[i];
+        const d = distance(hz.x, hz.y, en.x, en.y);
+        if (d <= hz.radius) {
+          const falloff = 1 - (d / hz.radius) * 0.55;
+          en.hazardStunTimer = Math.max(en.hazardStunTimer ?? 0, 0.9);
+          this.damageEnemy(en, Math.round(75 * falloff), en.x, en.y, Math.atan2(en.y - hz.y, en.x - hz.x));
+        }
+      }
+
+      const dp = distance(hz.x, hz.y, this.player.x, this.player.y);
+      if (dp <= hz.radius) {
+        const falloff = 1 - (dp / hz.radius) * 0.6;
+        this.player.hazardStunTimer = Math.max(this.player.hazardStunTimer, 0.55);
+        this.applyHazardDamagePlayer(Math.round(42 * falloff), hz.x, hz.y);
       }
     }
   }
@@ -1700,6 +2832,18 @@ export class GameEngine {
           return node.kind === 'terminal'
             ? `Hold [E] Hack ${node.label}`
             : `Hold [E] Plant Charge at ${node.label}`;
+        }
+      }
+    }
+    for (const hz of this.hazards) {
+      if (hz.kind === 'tripwire' && hz.phase === 'active') {
+        const seg = pointToSegmentDistance(p.x, p.y, hz.x, hz.y, hz.x2 ?? hz.x, hz.y2 ?? hz.y);
+        if (seg.dist <= 58) {
+          return 'Press [E] Disarm Tripwire';
+        }
+      } else if (hz.kind === 'shock_mine' && (hz.phase === 'active' || hz.phase === 'warning')) {
+        if (distance(p.x, p.y, hz.x, hz.y) <= 58) {
+          return 'Press [E] Disable Shock Mine';
         }
       }
     }
@@ -1740,6 +2884,8 @@ export class GameEngine {
       })),
       grenades: p.grenades,
       maxGrenades: p.maxGrenades,
+      flares: p.flares,
+      maxFlares: p.maxFlares,
       reloading: p.reloading,
       reloadProgress: p.reloading ? 1 - p.reloadTimer / p.reloadDuration : 0,
       objectiveTitle: this.objectiveTitle,
@@ -1768,6 +2914,7 @@ export class GameEngine {
       kills: this.kills,
       interactPrompt: this.computeNearbyPrompt(),
       miniMap: {
+        theme: this.missionConfig.theme,
         mapWidth: this.missionConfig.mapWidth,
         mapHeight: this.missionConfig.mapHeight,
         radarRadius: 750,
@@ -1786,9 +2933,21 @@ export class GameEngine {
         enemies: this.enemies
           .filter(
             (e) =>
-              e.type === 'boss' || distance(p.x, p.y, e.x, e.y) <= 750
+              e.type === 'boss' ||
+              (e.flareLitTimer ?? 0) > 0 ||
+              distance(p.x, p.y, e.x, e.y) <= 750
           )
-          .map((e) => ({ x: e.x, y: e.y, type: e.type })),
+          .map((e) => ({
+            x: e.x,
+            y: e.y,
+            type: e.type,
+            flareLit: (e.flareLitTimer ?? 0) > 0,
+          })),
+        flares: this.flares.map((fl) => ({
+          x: fl.x,
+          y: fl.y,
+          radius: fl.lightRadius,
+        })),
         objectives: this.objectiveNodes.map((n) => ({
           x: n.x,
           y: n.y,
@@ -1798,6 +2957,15 @@ export class GameEngine {
           protectActive: n.protectActive,
         })),
         pickups: this.pickups.map((pk) => ({ x: pk.x, y: pk.y, kind: pk.kind })),
+        hazards: this.hazards.map((hz) => ({
+          x: hz.x,
+          y: hz.y,
+          x2: hz.x2,
+          y2: hz.y2,
+          kind: hz.kind,
+          phase: hz.phase,
+          radius: hz.radius,
+        })),
       },
     });
   }
@@ -1861,6 +3029,7 @@ export class GameEngine {
     const height = parent ? parent.clientHeight : window.innerHeight;
 
     renderGameFrame(this.ctx, width, height, this.camera, {
+      theme: this.missionConfig.theme,
       mapWidth: this.missionConfig.mapWidth,
       mapHeight: this.missionConfig.mapHeight,
       floorZones: this.missionConfig.floorZones,
@@ -1868,12 +3037,14 @@ export class GameEngine {
       lights: this.missionConfig.lights,
       decals: this.decals,
       objectiveNodes: this.objectiveNodes,
+      hazards: this.hazards,
       pickups: this.pickups,
       enemies: this.enemies,
       dyingEnemies: this.dyingEnemies,
       player: this.player,
       projectiles: this.projectiles,
       grenades: this.grenades,
+      flares: this.flares,
       particles: this.particles,
       floatingTexts: this.floatingTexts,
       damageIndicators: this.damageIndicators,

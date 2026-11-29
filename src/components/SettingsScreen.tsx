@@ -35,6 +35,7 @@ const CONTROL_ROWS: [string, string][] = [
   ['1 / 2 / 3 / 4', 'Select Rifle / Shotgun / Pistol / SMG (or Mouse Wheel)'],
   ['E', 'Hack terminal, plant charge, repair core, collect'],
   ['Hold / Release G', 'Aim grenade arc & throw frag (Right Click cancels)'],
+  ['F', 'Fire tactical flare toward cursor (illuminates dark zones)'],
   ['M', 'Toggle tactical mini-map'],
   ['ESC', 'Pause / resume mission'],
 ];
@@ -323,7 +324,7 @@ export function SettingsScreen({
                 <p className="text-xs uppercase tracking-wider text-slate-400 font-medium mb-3">
                   Standard Arsenal Loadout
                 </p>
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
                   {WEAPON_SLOTS.map((id) => {
                     const w = WEAPONS[id];
                     return (
@@ -341,6 +342,10 @@ export function SettingsScreen({
                   <div className="bg-slate-900/80 border border-slate-800 rounded-md p-3 flex flex-col items-center gap-1.5 text-center">
                     <WeaponGlyph kind="grenade" className="w-8 h-6 text-orange-400" />
                     <span className="text-xs font-medium text-slate-200">G. Frag</span>
+                  </div>
+                  <div className="bg-slate-900/80 border border-slate-800 rounded-md p-3 flex flex-col items-center gap-1.5 text-center">
+                    <WeaponGlyph kind="flare" className="w-8 h-6 text-rose-400" />
+                    <span className="text-xs font-medium text-slate-200">F. Flare</span>
                   </div>
                 </div>
               </div>

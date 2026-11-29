@@ -43,6 +43,11 @@ export function updateEnemiesAI(
     enemy.muzzleFlashTimer = Math.max(0, enemy.muzzleFlashTimer - dt);
     enemy.fireCooldown = Math.max(0, enemy.fireCooldown - dt);
     enemy.stateTimer = Math.max(0, enemy.stateTimer - dt);
+    if (enemy.hazardSlowTimer) enemy.hazardSlowTimer = Math.max(0, enemy.hazardSlowTimer - dt);
+    if (enemy.hazardStunTimer) enemy.hazardStunTimer = Math.max(0, enemy.hazardStunTimer - dt);
+    if (enemy.hazardDamageCooldown) {
+      enemy.hazardDamageCooldown = Math.max(0, enemy.hazardDamageCooldown - dt);
+    }
 
     const distToPlayer = distance(enemy.x, enemy.y, player.x, player.y);
     const canSeePlayer =
@@ -167,6 +172,11 @@ export function updateEnemiesAI(
     let moveDirX = 0;
     let moveDirY = 0;
     let moveSpeed = cfg.speed;
+    if ((enemy.hazardStunTimer ?? 0) > 0) {
+      moveSpeed *= 0.28;
+    } else if ((enemy.hazardSlowTimer ?? 0) > 0) {
+      moveSpeed *= 0.54;
+    }
 
     // Attacking friendly Defense Objective
     if (targetObjective) {
@@ -298,8 +308,12 @@ export function updateEnemiesAI(
       }
     }
 
-    const totalVx = moveDirX * moveSpeed + sepX * 140;
-    const totalVy = moveDirY * moveSpeed + sepY * 140;
+    let hazardScale = 1;
+    if ((enemy.hazardStunTimer ?? 0) > 0) hazardScale = 0.28;
+    else if ((enemy.hazardSlowTimer ?? 0) > 0) hazardScale = 0.54;
+
+    const totalVx = moveDirX * moveSpeed + sepX * 140 * hazardScale;
+    const totalVy = moveDirY * moveSpeed + sepY * 140 * hazardScale;
     enemy.vx = totalVx;
     enemy.vy = totalVy;
 

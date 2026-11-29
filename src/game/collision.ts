@@ -248,3 +248,48 @@ export function castSightRay(
   }
   return { x: bestX, y: bestY };
 }
+
+export function pointToSegmentDistance(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): { dist: number; closestX: number; closestY: number } {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-8) {
+    return { dist: Math.hypot(px - x1, py - y1), closestX: x1, closestY: y1 };
+  }
+  const t = clamp(((px - x1) * dx + (py - y1) * dy) / lenSq, 0, 1);
+  const cx = x1 + dx * t;
+  const cy = y1 + dy * t;
+  return { dist: Math.hypot(px - cx, py - cy), closestX: cx, closestY: cy };
+}
+
+export function segmentsIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): { x: number; y: number } | null {
+  const rX = bx - ax;
+  const rY = by - ay;
+  const sX = dx - cx;
+  const sY = dy - cy;
+  const denom = rX * sY - rY * sX;
+  if (Math.abs(denom) < 1e-8) return null;
+
+  const u = ((cx - ax) * rY - (cy - ay) * rX) / denom;
+  const t = ((cx - ax) * sY - (cy - ay) * sX) / denom;
+  if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+    return { x: ax + t * rX, y: ay + t * rY };
+  }
+  return null;
+}

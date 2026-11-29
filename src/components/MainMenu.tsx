@@ -149,6 +149,10 @@ export function MainMenu({
                 kind="grenade"
                 className="w-5 h-4 text-orange-400/90"
               />
+              <WeaponGlyph
+                kind="flare"
+                className="w-5 h-4 text-rose-400/90"
+              />
             </div>
           </div>
         </aside>
